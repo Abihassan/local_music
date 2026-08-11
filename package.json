@@ -2,6 +2,16 @@
   "name": "LocalMusic",
   "version": "0.0.1",
   "private": true,
+  
+  "codegenConfig": {
+  "name": "NativeMusicSpec",
+  "type": "modules",
+  "jsSrcsDir": "specs",
+  "android": {
+    "javaPackageName": "com.localmusic.music"
+  }
+  },
+
   "scripts": {
     "android": "react-native run-android",
     "ios": "react-native run-ios",

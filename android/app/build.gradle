@@ -82,8 +82,8 @@ android {
         applicationId "com.localmusic"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode 20
+        versionName "1.9.0"
     }
     signingConfigs {
         debug {
@@ -92,15 +92,32 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        release {
+            def releaseStoreFile = System.getenv('LOCALMUSIC_RELEASE_STORE_FILE')
+            def releaseStorePassword = System.getenv('LOCALMUSIC_RELEASE_STORE_PASSWORD')
+            def releaseKeyAlias = System.getenv('LOCALMUSIC_RELEASE_KEY_ALIAS')
+            def releaseKeyPassword = System.getenv('LOCALMUSIC_RELEASE_KEY_PASSWORD')
+            if (releaseStoreFile && releaseStorePassword && releaseKeyAlias && releaseKeyPassword) {
+                storeFile file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
     }
+    def hasReleaseSigning = System.getenv('LOCALMUSIC_RELEASE_STORE_FILE') &&
+            System.getenv('LOCALMUSIC_RELEASE_STORE_PASSWORD') &&
+            System.getenv('LOCALMUSIC_RELEASE_KEY_ALIAS') &&
+            System.getenv('LOCALMUSIC_RELEASE_KEY_PASSWORD')
+
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            // Configure LOCALMUSIC_RELEASE_* environment variables for a signed release.
+            // Without them the release artifact is intentionally unsigned for manual signing.
+            signingConfig hasReleaseSigning ? signingConfigs.release : null
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
         }
@@ -108,8 +125,13 @@ android {
 }
 
 dependencies {
+
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
+
+    implementation("androidx.media3:media3-exoplayer:1.10.1")
+    implementation("androidx.media3:media3-session:1.10.1")
+    implementation("androidx.media3:media3-common:1.10.1")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
