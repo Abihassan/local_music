@@ -8,16 +8,10 @@ private const val UNKNOWN_TITLE = "Unknown title"
 private const val UNKNOWN_ARTIST = "Unknown artist"
 private const val UNKNOWN_ALBUM = "Unknown album"
 
-private fun albumArtworkUri(albumId: Long): String =
-    ContentUris.withAppendedId(
-        MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI,
-        albumId,
-    ).toString()
-
 // Android's MediaStore album content URI represents the album row. It is useful
 // as a stable artwork identifier and can be resolved by the UI/native layer.
 private fun legacyAlbumArtworkUri(albumId: Long): String =
-    "content://media/external/audio/albumart/$albumId"
+    if (albumId > 0L) "content://media/external/audio/albumart/$albumId" else ""
 
 data class LocalSong(
     val id: Long,
@@ -69,12 +63,13 @@ class MusicScanner(
         val ids = linkedSetOf<Long>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.Audio.Media._ID)
-        contentResolver.query(
+        val cursor = contentResolver.query(
             collection, projection,
             "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, null,
-        )?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            while (cursor.moveToNext()) ids += cursor.getLong(idColumn)
+        ) ?: throw IllegalStateException("MediaStore audio query failed")
+        cursor.use { c ->
+            val idColumn = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            while (c.moveToNext()) ids += c.getLong(idColumn)
         }
         return ids
     }
@@ -106,13 +101,14 @@ class MusicScanner(
         val selectionArgs = if (modifiedSinceMs == null) null else arrayOf((modifiedSinceMs / 1000L).toString())
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
-        contentResolver.query(
+        val cursor = contentResolver.query(
             collection,
             projection,
             selection,
             selectionArgs,
             sortOrder,
-        )?.use { cursor ->
+        ) ?: throw IllegalStateException("MediaStore audio query failed")
+        cursor.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val titleColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
             val artistColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
