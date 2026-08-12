@@ -55,7 +55,31 @@ class MusicScanner(
     private val contentResolver: ContentResolver,
 ) {
 
-    fun scan(): List<LocalSong> {
+    fun scan(): List<LocalSong> = scanInternal(null)
+
+    /**
+     * Returns only rows MediaStore reports as modified after [sinceMs]. A small
+     * safety window prevents boundary misses caused by second-level MediaStore
+     * timestamps.
+     */
+    fun scanModifiedSince(sinceMs: Long): List<LocalSong> =
+        scanInternal((sinceMs.coerceAtLeast(0L) - 3000L).coerceAtLeast(0L))
+
+    fun scanIds(): Set<Long> {
+        val ids = linkedSetOf<Long>()
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.Audio.Media._ID)
+        contentResolver.query(
+            collection, projection,
+            "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, null,
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            while (cursor.moveToNext()) ids += cursor.getLong(idColumn)
+        }
+        return ids
+    }
+
+    private fun scanInternal(modifiedSinceMs: Long?): List<LocalSong> {
         val songs = mutableListOf<LocalSong>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
@@ -71,18 +95,22 @@ class MusicScanner(
             MediaStore.Audio.Media.DISC_NUMBER,
             MediaStore.Audio.Media.IS_MUSIC,
             MediaStore.Audio.Media.DATE_ADDED,
+            MediaStore.Audio.Media.DATE_MODIFIED,
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.DATA,
         )
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val baseSelection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = if (modifiedSinceMs == null) baseSelection else
+            "$baseSelection AND ${MediaStore.Audio.Media.DATE_MODIFIED} >= ?"
+        val selectionArgs = if (modifiedSinceMs == null) null else arrayOf((modifiedSinceMs / 1000L).toString())
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
         contentResolver.query(
             collection,
             projection,
             selection,
-            null,
+            selectionArgs,
             sortOrder,
         )?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)

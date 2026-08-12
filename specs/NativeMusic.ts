@@ -77,6 +77,40 @@ export type NativeHistoryItem = {
 
 export interface Spec extends TurboModule {
   scanMusic(): Promise<NativeSong[]>;
+  scanLibrary(): Promise<{
+    songs: NativeSong[];
+    albums: NativeAlbum[];
+    artists: NativeArtist[];
+    genres: string[];
+    folders: string[];
+    updatedAt: number;
+  }>;
+  cancelLibraryScan(): Promise<boolean>;
+  getLibrarySyncState(): Promise<{
+    state: 'NEVER' | 'RUNNING' | 'SUCCESS' | 'ERROR' | 'CANCELLED';
+    startedAt: number;
+    completedAt: number;
+    lastError: string;
+    generation: number;
+    stage: string;
+    processed: number;
+    total: number;
+    progress: number;
+    pendingChanges: boolean;
+    syncMode: 'FULL' | 'INCREMENTAL';
+    addedCount: number;
+    updatedCount: number;
+    removedCount: number;
+    durationMs: number;
+  }>;
+  getCachedLibrary(): Promise<{
+    songs: NativeSong[];
+    albums: NativeAlbum[];
+    artists: NativeArtist[];
+    genres: string[];
+    folders: string[];
+    updatedAt: number;
+  } | null>;
   scanAlbums(): Promise<NativeAlbum[]>;
   scanArtists(): Promise<NativeArtist[]>;
   scanGenres(): Promise<string[]>;
@@ -87,6 +121,9 @@ export interface Spec extends TurboModule {
   getPlayedSongIds(): Promise<string[]>;
 
   setQueue(songs: NativeSong[]): Promise<void>;
+  addToQueue(song: NativeSong): Promise<void>;
+  playNext(song: NativeSong): Promise<void>;
+  clearUpcomingQueue(): Promise<void>;
   getQueue(): Promise<NativeSong[]>;
   moveQueueItem(fromIndex: number, toIndex: number): Promise<void>;
   removeQueueItem(index: number): Promise<void>;
@@ -131,12 +168,22 @@ export interface Spec extends TurboModule {
 
   getHistory(limit: number): Promise<NativeHistoryItem[]>;
   clearHistory(): Promise<void>;
+  clearPlayStatistics(): Promise<void>;
+  getDataSummary(): Promise<{favorites: number; history: number; playStats: number; playlists: number; playlistSongs: number; queue: number}>;
+  exportUserData(): Promise<string>;
+  saveUserDataToFile(): Promise<boolean>;
+  importUserData(json: string): Promise<{favorites: number; history: number; playStats: number; playlists: number; playlistSongs: number; queue: number}>;
+  restoreUserDataFromFile(): Promise<{favorites: number; history: number; playStats: number; playlists: number; playlistSongs: number; queue: number}>;
 
   createPlaylist(name: string): Promise<string>;
   renamePlaylist(playlistId: string, name: string): Promise<void>;
   getPlaylists(): Promise<NativePlaylist[]>;
-  addSongToPlaylist(playlistId: string, songId: string): Promise<void>;
+  addSongToPlaylist(playlistId: string, songId: string): Promise<boolean>;
+  addSongsToPlaylist(playlistId: string, songIds: string[]): Promise<number>;
+  clonePlaylist(playlistId: string, newName: string): Promise<string>;
+  removeSongsFromPlaylist(playlistId: string, songIds: string[]): Promise<number>;
   removeSongFromPlaylist(playlistId: string, songId: string): Promise<void>;
+  movePlaylistSong(playlistId: string, fromIndex: number, toIndex: number): Promise<void>;
   getPlaylistSongIds(playlistId: string): Promise<string[]>;
   deletePlaylist(playlistId: string): Promise<void>;
 
@@ -151,6 +198,9 @@ export interface Spec extends TurboModule {
   useEqualizerPreset(preset: number): void;
   setBassBoost(strength: number): void;
   setVirtualizer(strength: number): void;
+  resetAudioEffects(): void;
+  getAudioOutputInfo(): Promise<string>;
+  getSpatializerInfo(): Promise<string>;
   getUiSettings(): Promise<{appearance: string; accent: string}>;
   setUiSettings(appearance: string, accent: string): void;
 }

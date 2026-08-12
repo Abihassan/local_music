@@ -1,5 +1,8 @@
 package com.localmusic.music
 
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Virtualizer
@@ -49,6 +52,17 @@ class PlaybackService : MediaLibraryService() {
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
     private var virtualizer: Virtualizer? = null
+    private var activeAudioSessionId = 0
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            refreshAudioEffectsForRouteChange()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            refreshAudioEffectsForRouteChange()
+        }
+    }
     private val preferences by lazy { getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE) }
 
     private val playerListener = object : Player.Listener {
@@ -66,6 +80,33 @@ class PlaybackService : MediaLibraryService() {
         override fun onRepeatModeChanged(repeatMode: Int) = persistState()
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) persistState()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Media3 owns audio-focus transitions. Persist the desired playback state so
+            // an interruption (call, navigation prompt, another music app, etc.) does
+            // not lose the user's queue position.
+            persistState()
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            persistState()
+        }
+
+        @OptIn(UnstableApi::class)
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            if (activeAudioSessionId == audioSessionId) return
+            activeAudioSessionId = audioSessionId
+            releaseAudioEffects()
+            if (player?.isPlaying == true) {
+                ensureAudioEffects()
+            }
+        }
+
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            // Keep the persisted state current. Do not blindly retry: a bad local file
+            // should not cause an infinite playback-error loop.
+            persistState()
         }
     }
 
@@ -90,6 +131,11 @@ class PlaybackService : MediaLibraryService() {
             }
 
         player = exoPlayer
+        activeAudioSessionId = exoPlayer.audioSessionId
+        (getSystemService(AUDIO_SERVICE) as AudioManager).registerAudioDeviceCallback(
+            audioDeviceCallback,
+            handler,
+        )
         mediaSession = MediaLibrarySession.Builder(this, exoPlayer, PlaybackLibraryCallback())
             .build()
         restorePlayback()
@@ -160,6 +206,17 @@ class PlaybackService : MediaLibraryService() {
             mediaId: String,
         ): com.google.common.util.concurrent.ListenableFuture<LibraryResult<MediaItem>> {
             if (mediaId == ROOT_ID) return Futures.immediateFuture(LibraryResult.ofItem(browseItem(ROOT_ID, "LocalMusic", "Your local music library"), null))
+            val browseItem = when {
+                mediaId == SONGS_ID -> browseItem(SONGS_ID, "Songs", "All songs")
+                mediaId == ALBUMS_ID -> browseItem(ALBUMS_ID, "Albums", "Albums")
+                mediaId == ARTISTS_ID -> browseItem(ARTISTS_ID, "Artists", "Artists")
+                mediaId == GENRES_ID -> browseItem(GENRES_ID, "Genres", "Genres")
+                mediaId == PLAYLISTS_ID -> browseItem(PLAYLISTS_ID, "Playlists", "Playlists")
+                mediaId == FAVORITES_ID -> browseItem(FAVORITES_ID, "Favorites", "Favorites")
+                mediaId == RECENT_ID -> browseItem(RECENT_ID, "Recently Added", "Recently added songs")
+                else -> null
+            }
+            if (browseItem != null) return Futures.immediateFuture(LibraryResult.ofItem(browseItem, null))
             val songId = mediaId.removePrefix(SONG_PREFIX).toLongOrNull()
             if (mediaId.startsWith(SONG_PREFIX) && songId != null) {
                 val song = MusicScanner(contentResolver).scan().firstOrNull { it.id == songId }
@@ -173,8 +230,13 @@ class PlaybackService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             query: String,
             params: MediaLibraryService.LibraryParams?,
-        ): com.google.common.util.concurrent.ListenableFuture<LibraryResult<Void>> =
-            Futures.immediateFuture(LibraryResult.ofVoid(params))
+        ): com.google.common.util.concurrent.ListenableFuture<LibraryResult<Void>> {
+            // Search is local and synchronous over MediaStore. Notify the controller
+            // immediately so Android Auto / external MediaBrowser clients can request
+            // the paged results through onGetSearchResult.
+            session.notifySearchResultChanged(browser, query, 0, params)
+            return Futures.immediateFuture(LibraryResult.ofVoid(params))
+        }
 
         override fun onGetSearchResult(
             session: MediaLibrarySession,
@@ -192,7 +254,8 @@ class PlaybackService : MediaLibraryService() {
         }
 
         private fun pageSlice(items: List<MediaItem>, page: Int, pageSize: Int): List<MediaItem> {
-            if (page < 0 || pageSize <= 0) return emptyList()
+            if (page < 0) return emptyList()
+            if (pageSize <= 0) return if (page == 0) items else emptyList()
             val from = (page * pageSize).coerceAtMost(items.size)
             val to = (from + pageSize).coerceAtMost(items.size)
             return items.subList(from, to)
@@ -264,6 +327,14 @@ class PlaybackService : MediaLibraryService() {
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                 }
 
+                COMMAND_GET_SPATIALIZER_INFO -> {
+                    return Futures.immediateFuture(
+                        SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply {
+                            putString(EXTRA_SPATIALIZER_INFO_JSON, buildSpatializerInfoJson())
+                        })
+                    )
+                }
+
                 COMMAND_GET_EQUALIZER_INFO -> {
                     return Futures.immediateFuture(
                         SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply {
@@ -299,6 +370,29 @@ class PlaybackService : MediaLibraryService() {
                     }
                     preferences.edit().putInt(PREFERENCE_BASS_STRENGTH, strength).apply()
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+
+                COMMAND_RESET_AUDIO_EFFECTS -> {
+                    val resetEditor = preferences.edit()
+                        .putBoolean(PREFERENCE_EQUALIZER_ENABLED, false)
+                        .putInt(PREFERENCE_BASS_STRENGTH, 0)
+                        .putInt(PREFERENCE_VIRTUALIZER_STRENGTH, 0)
+                        .putInt(PREFERENCE_EQ_PRESET, -1)
+                    preferences.all.keys
+                        .filter { it.startsWith(PREFERENCE_EQ_LEVEL_PREFIX) }
+                        .forEach(resetEditor::remove)
+                    resetEditor.apply()
+                    releaseAudioEffects()
+                    ensureAudioEffects()
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+
+                COMMAND_GET_AUDIO_OUTPUT_INFO -> {
+                    return Futures.immediateFuture(
+                        SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply {
+                            putString(EXTRA_AUDIO_OUTPUT_INFO_JSON, buildAudioOutputInfoJson())
+                        })
+                    )
                 }
 
                 COMMAND_SET_VIRTUALIZER -> {
@@ -345,6 +439,28 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
+    private fun refreshAudioEffectsForRouteChange() {
+        val wasEnabled = preferences.getBoolean(PREFERENCE_EQUALIZER_ENABLED, false)
+        val bassStrength = preferences.getInt(PREFERENCE_BASS_STRENGTH, 0)
+        val virtualizerStrength = preferences.getInt(PREFERENCE_VIRTUALIZER_STRENGTH, 0)
+        releaseAudioEffects()
+        if (player?.audioSessionId != activeAudioSessionId) {
+            activeAudioSessionId = player?.audioSessionId ?: 0
+        }
+        if (wasEnabled || bassStrength > 0 || virtualizerStrength > 0) {
+            ensureAudioEffects()
+        }
+    }
+
+    private fun releaseAudioEffects() {
+        try { equalizer?.release() } catch (_: Throwable) {}
+        try { bassBoost?.release() } catch (_: Throwable) {}
+        try { virtualizer?.release() } catch (_: Throwable) {}
+        equalizer = null
+        bassBoost = null
+        virtualizer = null
+    }
+
     private fun ensureAudioEffects(): Triple<Equalizer?, BassBoost?, Virtualizer?>? {
         val audioSessionId = player?.audioSessionId ?: 0
         if (audioSessionId == 0) return null
@@ -368,12 +484,7 @@ class PlaybackService : MediaLibraryService() {
             }
             Triple(equalizer, bassBoost, virtualizer)
         } catch (_: Throwable) {
-            equalizer?.release()
-            bassBoost?.release()
-            virtualizer?.release()
-            equalizer = null
-            bassBoost = null
-            virtualizer = null
+            releaseAudioEffects()
             null
         }
     }
@@ -408,6 +519,51 @@ class PlaybackService : MediaLibraryService() {
                 val level = preferences.getInt(PREFERENCE_EQ_LEVEL_PREFIX + band, 0).coerceIn(range[0].toInt(), range[1].toInt())
                 try { eq.setBandLevel(band.toShort(), level.toShort()) } catch (_: Throwable) {}
             }
+        }
+    }
+
+    private fun buildAudioOutputInfoJson(): String {
+        val json = JSONObject()
+        val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        val devices = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+        } else emptyList()
+        val names = JSONArray()
+        devices.forEach { device ->
+            names.put(JSONObject().apply {
+                put("type", device.type)
+                put("productName", device.productName?.toString() ?: "")
+                put("address", device.address ?: "")
+            })
+        }
+        json.put("devices", names)
+        json.put("activeCount", devices.size)
+        return json.toString()
+    }
+
+    private fun buildSpatializerInfoJson(): String {
+        val json = JSONObject()
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+            json.put("available", false)
+            json.put("enabled", false)
+            json.put("supported", false)
+            json.put("reason", "Spatializer requires Android 12 (API 31) or newer.")
+            return json.toString()
+        }
+        return try {
+            val spatializer = (getSystemService(AUDIO_SERVICE) as AudioManager).spatializer
+            json.put("available", spatializer.isAvailable)
+            json.put("enabled", spatializer.isEnabled)
+            json.put("supported", spatializer.isAvailable)
+            json.put("immersiveAudioLevel", spatializer.immersiveAudioLevel)
+            json.put("canBeSpatialized", spatializer.isAvailable && spatializer.isEnabled)
+            json.toString()
+        } catch (error: Throwable) {
+            json.put("available", false)
+            json.put("enabled", false)
+            json.put("supported", false)
+            json.put("reason", error.message ?: "Spatializer unavailable")
+            json.toString()
         }
     }
 
@@ -517,12 +673,8 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         persistState()
         handler.removeCallbacksAndMessages(SLEEP_TIMER_TOKEN)
-        equalizer?.release()
-        bassBoost?.release()
-        virtualizer?.release()
-        equalizer = null
-        bassBoost = null
-        virtualizer = null
+        (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(audioDeviceCallback)
+        releaseAudioEffects()
         player?.removeListener(playerListener)
         mediaSession?.release()
         mediaSession = null
@@ -550,21 +702,26 @@ class PlaybackService : MediaLibraryService() {
         const val COMMAND_CANCEL_SLEEP_TIMER = "localmusic.CANCEL_SLEEP_TIMER"
         const val COMMAND_GET_SLEEP_TIMER = "localmusic.GET_SLEEP_TIMER"
         const val COMMAND_SET_GAPLESS = "localmusic.SET_GAPLESS"
+        const val COMMAND_GET_SPATIALIZER_INFO = "localmusic.GET_SPATIALIZER_INFO"
         const val COMMAND_GET_EQUALIZER_INFO = "localmusic.GET_EQUALIZER_INFO"
         const val COMMAND_SET_EQUALIZER = "localmusic.SET_EQUALIZER"
         const val COMMAND_SET_EQUALIZER_BAND = "localmusic.SET_EQUALIZER_BAND"
         const val COMMAND_USE_EQUALIZER_PRESET = "localmusic.USE_EQUALIZER_PRESET"
         const val COMMAND_SET_BASS = "localmusic.SET_BASS"
         const val COMMAND_SET_VIRTUALIZER = "localmusic.SET_VIRTUALIZER"
+        const val COMMAND_RESET_AUDIO_EFFECTS = "localmusic.RESET_AUDIO_EFFECTS"
+        const val COMMAND_GET_AUDIO_OUTPUT_INFO = "localmusic.GET_AUDIO_OUTPUT_INFO"
         const val EXTRA_SLEEP_TIMER_MS = "sleep_timer_ms"
         const val EXTRA_SLEEP_TIMER_REMAINING_MS = "sleep_timer_remaining_ms"
         const val EXTRA_GAPLESS_ENABLED = "gapless_enabled"
         const val EXTRA_EQUALIZER_ENABLED = "equalizer_enabled"
+        const val EXTRA_SPATIALIZER_INFO_JSON = "spatializer_info_json"
         const val EXTRA_EQUALIZER_INFO_JSON = "equalizer_info_json"
         const val EXTRA_EQUALIZER_BAND = "equalizer_band"
         const val EXTRA_EQUALIZER_LEVEL = "equalizer_level"
         const val EXTRA_EQUALIZER_PRESET = "equalizer_preset"
         const val EXTRA_EFFECT_STRENGTH = "effect_strength"
+        const val EXTRA_AUDIO_OUTPUT_INFO_JSON = "audio_output_info_json"
         const val PREFERENCES_NAME = "localmusic_playback_settings"
         const val PREFERENCE_GAPLESS_ENABLED = "gapless_enabled"
         const val PREFERENCE_EQUALIZER_ENABLED = "equalizer_enabled"

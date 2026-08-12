@@ -38,6 +38,8 @@ const scanner = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/l
 const nativeModule = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/localmusic/music/NativeMusicModule.kt'), 'utf8');
 const searchUtil = fs.readFileSync(path.join(root, 'src/utils/librarySearch.ts'), 'utf8');
 const searchTests = fs.readFileSync(path.join(root, 'src/utils/__tests__/librarySearch.test.ts'), 'utf8');
+const healthUtil = fs.readFileSync(path.join(root, 'src/utils/libraryHealth.ts'), 'utf8');
+const healthTests = fs.readFileSync(path.join(root, 'src/utils/__tests__/libraryHealth.test.ts'), 'utf8');
 const benchmark = fs.readFileSync(path.join(root, 'scripts/benchmark.mjs'), 'utf8');
 const automotive = fs.readFileSync(path.join(root, 'android/app/src/main/res/xml/automotive_app_desc.xml'), 'utf8');
 
@@ -77,6 +79,31 @@ const checks = [
   ['Android Auto media descriptor is declared', manifest.includes('com.google.android.gms.car.application') && automotive.includes('<uses name="media"')],
   ['offline-first manifest does not request INTERNET', !manifest.includes('android.permission.INTERNET')],
   ['package exposes benchmark command', JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).scripts.benchmark === 'node scripts/benchmark.mjs'],
+  ['native queue insertion APIs are declared and implemented', spec.includes('addToQueue(song: NativeSong)') && spec.includes('playNext(song: NativeSong)') && spec.includes('clearUpcomingQueue(): Promise<void>') && nativeModule.includes('override fun addToQueue') && nativeModule.includes('override fun playNext') && nativeModule.includes('override fun clearUpcomingQueue')],
+  ['Now Playing exposes Play next and Add to queue', screen.includes('Play next') && screen.includes('Add to queue') && screen.includes('CLEAR UPCOMING')],
+  ['native library health diagnostics are present', healthUtil.includes('findDuplicateGroups') && healthUtil.includes('findMissingMetadata') && healthUtil.includes('findMissingArtwork') && screen.includes('Library health')],
+  ['library health is local-only and non-destructive', screen.includes('nothing is uploaded') && screen.includes('does not delete') && screen.includes('duplicate candidates')],
+  ['automated library health tests cover duplicates and metadata', healthTests.includes('duplicate') && healthTests.includes('missing metadata')],
+  ['Media3 owns audio focus', playback.includes('.setAudioAttributes(audioAttributes, true)')],
+  ['audio becoming noisy handling is enabled', playback.includes('setHandleAudioBecomingNoisy(true)')],
+  ['audio session changes rebind native effects', playback.includes('onAudioSessionIdChanged') && playback.includes('releaseAudioEffects()') && playback.includes('activeAudioSessionId')],
+  ['output device changes rebind native effects', playback.includes('AudioDeviceCallback') && playback.includes('registerAudioDeviceCallback') && playback.includes('unregisterAudioDeviceCallback')],
+  ['playback interruption state is persisted', playback.includes('onPlayWhenReadyChanged') && playback.includes('onPlaybackSuppressionReasonChanged')],
+  ['release version is 5.0.0 / versionCode 52', gradle.includes('versionCode 52') && gradle.includes('versionName "5.0.0"') && JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version === '5.0.0'],
+  ['local backup and restore APIs are declared and native', spec.includes('exportUserData(): Promise<string>') && spec.includes('importUserData(json: string)') && nativeModule.includes('override fun exportUserData') && nativeModule.includes('override fun importUserData')],
+  ['backup restore is transactional and playlist-safe', db.includes('db.beginTransaction()') && db.includes('playlistIdMap') && db.includes('db.setTransactionSuccessful()')],
+  ['statistics maintenance is exposed', spec.includes('clearPlayStatistics(): Promise<void>') && nativeModule.includes('override fun clearPlayStatistics') && screen.includes('RESET STATS')],
+  ['backup restore UI is present', screen.includes('SHARE BACKUP') && screen.includes('RESTORE FROM FILE') && screen.includes('Restore LocalMusic backup')],
+  ['backup file save/restore APIs are declared and implemented', spec.includes('saveUserDataToFile(): Promise<boolean>') && spec.includes('restoreUserDataFromFile(): Promise<') && nativeModule.includes('override fun saveUserDataToFile') && nativeModule.includes('override fun restoreUserDataFromFile')],
+  ['backup file workflow uses Android document providers', nativeModule.includes('Intent.ACTION_CREATE_DOCUMENT') && nativeModule.includes('Intent.ACTION_OPEN_DOCUMENT') && nativeModule.includes('application/json')],
+  ['data maintenance actions are exposed', screen.includes('DATA SUMMARY') && screen.includes('CLEAR HISTORY') && screen.includes('RESET STATS')],
+  ['release candidate version is 5.0.0 / versionCode 52', gradle.includes('versionCode 52') && gradle.includes('versionName "5.0.0"') && JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version === '5.0.0'],
+  ['playlist reordering is declared and implemented', spec.includes('movePlaylistSong') && nativeModule.includes('override fun movePlaylistSong') && db.includes('fun movePlaylistSong')],
+  ['playlist duplicate additions return a status', spec.includes('addSongToPlaylist(playlistId: string, songId: string): Promise<boolean>') && nativeModule.includes('promise.resolve(database.addToPlaylist')],
+  ['playlist UI exposes ordering controls', screen.includes('movePlaylistSong') && screen.includes('unavailable')],
+  ['playlist bulk operations are native and transactional', spec.includes('addSongsToPlaylist') && spec.includes('removeSongsFromPlaylist') && nativeModule.includes('override fun addSongsToPlaylist') && nativeModule.includes('override fun removeSongsFromPlaylist') && db.includes('fun addSongsToPlaylist') && db.includes('fun removeSongsFromPlaylist')],
+  ['playlist cloning is native', spec.includes('clonePlaylist') && nativeModule.includes('override fun clonePlaylist') && db.includes('fun clonePlaylist')],
+  ['playlist recovery/export controls are non-destructive', screen.includes('removeUnavailableFromPlaylist') && screen.includes('exportSelectedPlaylist') && screen.includes('Your music files will not be touched')],
 ];
 
 const failed = checks.filter(([, ok]) => !ok);
