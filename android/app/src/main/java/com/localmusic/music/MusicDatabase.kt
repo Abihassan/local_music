@@ -127,7 +127,12 @@ class MusicDatabase(context: Context) :
             processed INTEGER NOT NULL DEFAULT 0,
             total INTEGER NOT NULL DEFAULT 0,
             progress INTEGER NOT NULL DEFAULT 0,
-            pending_changes INTEGER NOT NULL DEFAULT 0
+            pending_changes INTEGER NOT NULL DEFAULT 0,
+            sync_mode TEXT NOT NULL DEFAULT 'FULL',
+            added_count INTEGER NOT NULL DEFAULT 0,
+            updated_count INTEGER NOT NULL DEFAULT 0,
+            removed_count INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0
         )""")
         db.execSQL("INSERT INTO library_sync_state(id) VALUES(1)")
     }

@@ -273,12 +273,19 @@ class NativeMusicModule(
         }
 
         val startedAt = System.currentTimeMillis()
+        var syncModeForState = "DETECTING"
         libraryScanCancelRequested = false
-        database.saveLibrarySyncState("RUNNING", startedAt, 0L, "", generation, "STARTING", 0, 5, 0, false, "DETECTING", 0, 0, 0, 0L)
+        try {
+            database.saveLibrarySyncState("RUNNING", startedAt, 0L, "", generation, "STARTING", 0, 5, 0, false, "DETECTING", 0, 0, 0, 0L)
+        } catch (error: Exception) {
+            synchronized(libraryScanLock) { libraryScanRunning = false }
+            Log.e(TAG, "Failed to initialize library sync state", error)
+            promise.reject("MUSIC_LIBRARY_SCAN_ERROR", error.message, error)
+            return
+        }
         emitLibrarySyncStateChanged()
 
         Thread {
-            var syncModeForState = "FULL"
             try {
                 val scanner = MusicScanner(context.contentResolver)
                 val cached = database.getLibraryCache(LIBRARY_CACHE_KEY)
@@ -309,11 +316,18 @@ class NativeMusicModule(
                     val cachedSongs = cachedRoot!!.getJSONArray("songs").toLocalSongs()
                     val currentIds = scanner.scanIds()
                     val byId = cachedSongs.associateBy { it.id }.toMutableMap()
-                    removedCount = byId.keys.count { it !in currentIds }
-                    byId.keys.removeIf { it !in currentIds }
+                    val removedIds = byId.keys.filter { it !in currentIds }
+                    removedCount = removedIds.size
+                    removedIds.forEach(byId::remove)
 
-                    val modified = scanner.scanModifiedSince(previousUpdatedAt)
-                    for (song in modified) {
+                    // Detect both timestamp-based edits and newly indexed rows.
+                    // A copied file may retain an old DATE_MODIFIED timestamp, so
+                    // ID-difference detection is required for a reliable rescan.
+                    val newIds = currentIds - cachedSongs.mapTo(mutableSetOf()) { it.id }
+                    val changed = linkedMapOf<Long, LocalSong>()
+                    scanner.scanModifiedSince(previousUpdatedAt).forEach { changed[it.id] = it }
+                    scanner.scanByIds(newIds).forEach { changed[it.id] = it }
+                    for (song in changed.values) {
                         val old = byId[song.id]
                         if (old == null) addedCount++ else if (songJson(old).toString() != songJson(song).toString()) updatedCount++
                         byId[song.id] = song
@@ -321,32 +335,27 @@ class NativeMusicModule(
                     songs = byId.values.sortedBy { it.title.lowercase(Locale.ROOT) }
                     checkpoint("SONGS", 1)
 
-                    if (addedCount == 0 && updatedCount == 0 && removedCount == 0) {
-                        albums = cachedRoot.getJSONArray("albums").toLocalAlbums()
-                        artists = cachedRoot.getJSONArray("artists").toLocalArtists()
-                        genres = cachedRoot.getJSONArray("genres").toStringList()
-                        folders = cachedRoot.getJSONArray("folders").toStringList()
-                        checkpoint("CACHE_VALID", 5)
-                    } else {
-                        checkpoint("ALBUMS", 2)
-                        albums = scanner.scanAlbums()
-                        checkpoint("ARTISTS", 3)
-                        artists = scanner.scanArtists()
-                        checkpoint("GENRES", 4)
-                        genres = scanner.scanGenres()
-                        checkpoint("FOLDERS", 5)
-                        folders = scanner.scanFolders()
-                    }
+                    // Songs are the canonical source of truth. Always rebuild
+                    // derived collections from the current song set so a stale
+                    // album/artist/folder cache can never survive a successful scan.
+                    checkpoint("ALBUMS", 2)
+                    albums = buildAlbumsFromSongs(songs)
+                    checkpoint("ARTISTS", 3)
+                    artists = buildArtistsFromSongs(songs)
+                    checkpoint("GENRES", 4)
+                    genres = scanner.scanGenres()
+                    checkpoint("FOLDERS", 5)
+                    folders = buildFoldersFromSongs(songs)
                 } else {
                     songs = scanner.scan()
                     checkpoint("SONGS", 1)
-                    albums = scanner.scanAlbums()
+                    albums = buildAlbumsFromSongs(songs)
                     checkpoint("ALBUMS", 2)
-                    artists = scanner.scanArtists()
+                    artists = buildArtistsFromSongs(songs)
                     checkpoint("ARTISTS", 3)
                     genres = scanner.scanGenres()
                     checkpoint("GENRES", 4)
-                    folders = scanner.scanFolders()
+                    folders = buildFoldersFromSongs(songs)
                     checkpoint("FOLDERS", 5)
                     addedCount = songs.size
                 }
@@ -426,11 +435,52 @@ class NativeMusicModule(
                 promise.resolve(null)
                 return
             }
-            promise.resolve(libraryCacheMap(JSONObject(cached.first)))
+            val root = JSONObject(cached.first)
+            val songs = root.optJSONArray("songs")?.toLocalSongs() ?: emptyList()
+            val albums = buildAlbumsFromSongs(songs)
+            val artists = buildArtistsFromSongs(songs)
+            val genres = root.optJSONArray("genres")?.toStringList() ?: emptyList()
+            val folders = buildFoldersFromSongs(songs)
+            val updatedAt = root.optLong("updatedAt", cached.second)
+            promise.resolve(libraryCacheMap(songs, albums, artists, genres, folders, updatedAt))
         } catch (error: Exception) {
             promise.reject("MUSIC_LIBRARY_CACHE_ERROR", error.message, error)
         }
     }
+
+    private fun buildAlbumsFromSongs(songs: List<LocalSong>): List<LocalAlbum> {
+        data class Acc(val id: Long, val title: String, val artist: String, var count: Int)
+        val map = linkedMapOf<Long, Acc>()
+        songs.forEach { song ->
+            val key = song.albumId
+            val existing = map[key]
+            if (existing == null) {
+                map[key] = Acc(key, song.album.ifBlank { "Unknown album" }, song.artist.ifBlank { "Unknown artist" }, 1)
+            } else {
+                existing.count++
+            }
+        }
+        return map.values.sortedBy { it.title.lowercase(Locale.ROOT) }.map {
+            LocalAlbum(it.id, it.title, it.artist, it.count, if (it.id > 0L) "content://media/external/audio/albumart/${it.id}" else "")
+        }
+    }
+
+    private fun buildArtistsFromSongs(songs: List<LocalSong>): List<LocalArtist> {
+        data class Acc(val name: String, var songs: Int, val albums: MutableSet<Long>)
+        val map = linkedMapOf<String, Acc>()
+        songs.forEach { song ->
+            val name = song.artist.ifBlank { "Unknown artist" }
+            val existing = map[name]
+            if (existing == null) map[name] = Acc(name, 1, linkedSetOf(song.albumId))
+            else { existing.songs++; existing.albums += song.albumId }
+        }
+        return map.values.sortedBy { it.name.lowercase(Locale.ROOT) }.mapIndexed { index, it ->
+            LocalArtist(index.toLong() + 1L, it.name, it.songs, it.albums.size)
+        }
+    }
+
+    private fun buildFoldersFromSongs(songs: List<LocalSong>): List<String> =
+        songs.asSequence().map { it.folder }.filter { it.isNotBlank() }.distinct().sortedBy { it.lowercase(Locale.ROOT) }.toList()
 
     override fun scanAlbums(promise: Promise) {
         scanInBackground(
@@ -1293,8 +1343,8 @@ class NativeMusicModule(
         try {
             val ids = buildList {
                 for (index in 0 until songIds.size()) {
-                    val value = songIds.getString(index)
-                    if (value != null) add(value)
+                    val id = songIds.getString(index)
+                    if (id != null) add(id)
                 }
             }
             promise.resolve(database.addSongsToPlaylist(playlistId.toLong(), ids))
@@ -1315,8 +1365,8 @@ class NativeMusicModule(
         try {
             val ids = buildList {
                 for (index in 0 until songIds.size()) {
-                    val value = songIds.getString(index)
-                    if (value != null) add(value)
+                    val id = songIds.getString(index)
+                    if (id != null) add(id)
                 }
             }
             promise.resolve(database.removeSongsFromPlaylist(playlistId.toLong(), ids))

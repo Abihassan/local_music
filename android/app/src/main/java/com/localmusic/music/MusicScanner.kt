@@ -7,11 +7,18 @@ import android.provider.MediaStore
 private const val UNKNOWN_TITLE = "Unknown title"
 private const val UNKNOWN_ARTIST = "Unknown artist"
 private const val UNKNOWN_ALBUM = "Unknown album"
+private val PLAYABLE_AUDIO_SELECTION = "${MediaStore.Audio.Media.DURATION} > 0"
+
+private fun albumArtworkUri(albumId: Long): String =
+    ContentUris.withAppendedId(
+        MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI,
+        albumId,
+    ).toString()
 
 // Android's MediaStore album content URI represents the album row. It is useful
 // as a stable artwork identifier and can be resolved by the UI/native layer.
 private fun legacyAlbumArtworkUri(albumId: Long): String =
-    if (albumId > 0L) "content://media/external/audio/albumart/$albumId" else ""
+    "content://media/external/audio/albumart/$albumId"
 
 data class LocalSong(
     val id: Long,
@@ -63,18 +70,46 @@ class MusicScanner(
         val ids = linkedSetOf<Long>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.Audio.Media._ID)
-        val cursor = contentResolver.query(
+        contentResolver.query(
             collection, projection,
-            "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, null,
-        ) ?: throw IllegalStateException("MediaStore audio query failed")
-        cursor.use { c ->
-            val idColumn = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            while (c.moveToNext()) ids += c.getLong(idColumn)
+            PLAYABLE_AUDIO_SELECTION, null, null,
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            while (cursor.moveToNext()) ids += cursor.getLong(idColumn)
         }
         return ids
     }
 
+    /**
+     * Fetches a bounded set of MediaStore rows by ID. This closes a subtle
+     * incremental-sync gap: a newly indexed file can have an old DATE_MODIFIED
+     * value, so relying only on DATE_MODIFIED can miss it.
+     */
+    fun scanByIds(ids: Set<Long>): List<LocalSong> {
+        if (ids.isEmpty()) return emptyList()
+        val result = mutableListOf<LocalSong>()
+        // SQLite/ContentResolver has a practical bind-argument limit. Keep
+        // batches small so large libraries remain reliable.
+        ids.chunked(200).forEach { batch ->
+            result += scanInternalBySelection(
+                "($PLAYABLE_AUDIO_SELECTION) AND ${MediaStore.Audio.Media._ID} IN (${batch.joinToString(",") { "?" }})",
+                batch.map { it.toString() }.toTypedArray(),
+            )
+        }
+        return result
+    }
+
     private fun scanInternal(modifiedSinceMs: Long?): List<LocalSong> {
+        val selection = if (modifiedSinceMs == null) {
+            PLAYABLE_AUDIO_SELECTION
+        } else {
+            "$PLAYABLE_AUDIO_SELECTION AND ${MediaStore.Audio.Media.DATE_MODIFIED} >= ?"
+        }
+        val selectionArgs = if (modifiedSinceMs == null) null else arrayOf((modifiedSinceMs / 1000L).toString())
+        return scanInternalBySelection(selection, selectionArgs)
+    }
+
+    private fun scanInternalBySelection(selection: String, selectionArgs: Array<String>?): List<LocalSong> {
         val songs = mutableListOf<LocalSong>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
@@ -95,20 +130,15 @@ class MusicScanner(
             MediaStore.Audio.Media.DATA,
         )
 
-        val baseSelection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
-        val selection = if (modifiedSinceMs == null) baseSelection else
-            "$baseSelection AND ${MediaStore.Audio.Media.DATE_MODIFIED} >= ?"
-        val selectionArgs = if (modifiedSinceMs == null) null else arrayOf((modifiedSinceMs / 1000L).toString())
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
 
-        val cursor = contentResolver.query(
+        contentResolver.query(
             collection,
             projection,
             selection,
             selectionArgs,
             sortOrder,
-        ) ?: throw IllegalStateException("MediaStore audio query failed")
-        cursor.use { cursor ->
+        )?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val titleColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
             val artistColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -175,7 +205,7 @@ class MusicScanner(
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.ARTIST,
         )
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = PLAYABLE_AUDIO_SELECTION
 
         contentResolver.query(
             collection, projection, selection, null, null,
@@ -261,7 +291,7 @@ class MusicScanner(
         val folders = linkedSetOf<String>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.Audio.Media.DATA)
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = PLAYABLE_AUDIO_SELECTION
         contentResolver.query(collection, projection, selection, null, null)?.use { cursor ->
             val dataColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
             while (cursor.moveToNext()) {
@@ -313,7 +343,7 @@ class MusicScanner(
     private fun countSongsForAlbum(albumId: Long): Int {
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = arrayOf(MediaStore.Audio.Media._ID)
-        val selection = "${MediaStore.Audio.Media.ALBUM_ID} = ? AND ${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val selection = "${MediaStore.Audio.Media.ALBUM_ID} = ? AND $PLAYABLE_AUDIO_SELECTION"
 
         return contentResolver.query(
             collection,
